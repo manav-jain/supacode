@@ -3,6 +3,10 @@
     {
       "mirror" : "https://github.com/manav-jain/CodeEditLanguages.git",
       "original" : "https://github.com/CodeEditApp/CodeEditLanguages.git"
+    },
+    {
+      "mirror" : "https://github.com/manav-jain/CodeEditSourceEditor.git",
+      "original" : "https://github.com/CodeEditApp/CodeEditSourceEditor"
     }
   ],
   "version" : 1

@@ -1,77 +1,52 @@
+import AppKit
+import CodeEditLanguages
+import CodeEditSourceEditor
 import ComposableArchitecture
-import STTextView
 import SwiftUI
 
-/// The in-app editor surface. Wraps STTextView's SwiftUI `TextView` (2.3.10),
-/// which binds an `AttributedString`; we bridge that to the feature's plain
-/// `String` buffer and layer tree-sitter syntax highlighting on top (Phase 5b).
+/// The in-app editor surface, backed by `CodeEditSourceEditor` (the CodeEdit
+/// project's editor). It owns its text buffer + native undo via a `Binding<String>`
+/// and provides tree-sitter syntax highlighting across 40+ languages
+/// (`CodeEditLanguages`), line numbers, a minimap, and find/replace out of the box.
 ///
-/// Highlighting + symbol extraction run in `EditorHighlightModel`, a non-TCA
-/// `@Observable` coordinator owned by the view: it parses the buffer with
-/// tree-sitter (Swift today; the language registry is extensible), colors the
-/// bound `AttributedString`, and exposes the file's declarations for the
-/// Go-to-Symbol picker (⇧⌘O). Shows an inline empty state when no file is bound
-/// and an error state when a load fails.
+/// The reducer (`EditorFeature`) remains the source of truth for the file's text,
+/// load/save lifecycle, external-change reconciliation, git diff, and blame; the
+/// view bridges those into the editor and overlays the diff toggle, blame bar, and
+/// "changed on disk" banner.
 struct EditorView: View {
   @Bindable var store: StoreOf<EditorFeature>
-  @State private var highlightModel = EditorHighlightModel()
-  @State private var selection: NSRange?
-  @State private var isShowingSymbols = false
+
+  /// Selection / scroll / find state owned by the editor. We read the caret line
+  /// from here to drive inline blame and write a cursor position to jump to a
+  /// find-in-files match.
+  @State private var editorState = SourceEditorState()
+
+  /// Stable editor configuration, built once. It must not change across renders:
+  /// `CodeEditSourceEditor` applies config deltas via `didSetOnController`, which
+  /// force-unwraps the controller's text view, so a config that mutated (e.g. with
+  /// the load state) could fire before the view is ready and crash. The system
+  /// colors in the theme adapt to Light/Dark at draw time regardless.
+  @State private var configuration = SourceEditorConfiguration(
+    appearance: .init(
+      theme: CESEditorTheme.system,
+      font: .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .regular),
+      wrapLines: true
+    )
+  )
 
   var body: some View {
     content
-      .onAppear {
-        highlightModel.setFileURL(store.fileURL)
-        highlightModel.scheduleHighlight(for: store.text)
-        // Re-paint already-computed colors in case this tab's text view was
-        // rebuilt while switched away (the reparse above is skipped when nothing
-        // changed, so it wouldn't re-color on its own).
-        highlightModel.applyCachedHighlights()
-        highlightModel.updateGutter(status: store.gutterStatus)
-        revealPendingLineIfReady()
-        // Compute the gutter strip for the file that's already loaded.
-        store.send(.refreshGutter)
-      }
-      .onChange(of: store.fileURL) { _, newValue in
-        highlightModel.setFileURL(newValue)
-        highlightModel.scheduleHighlight(for: store.text)
-        store.send(.refreshGutter)
-      }
-      .onChange(of: store.text) { _, newValue in
-        highlightModel.scheduleHighlight(for: newValue)
-        // The buffer just landed (load or external reload) — if a find-in-files
-        // open seeded a pending line, jump to it now that the text exists.
-        revealPendingLineIfReady()
-      }
-      .onChange(of: store.pendingScrollLine) { _, _ in
-        // A new jump target arrived (e.g. re-activating a match in an already-open
-        // file, where the text doesn't change). Reveal it immediately.
-        revealPendingLineIfReady()
-      }
+      // A find-in-files open may seed a target line before or after the buffer
+      // lands; reveal it once the file is loaded and whenever a new target arrives.
+      .onChange(of: store.text) { _, _ in revealPendingLineIfReady() }
+      .onChange(of: store.pendingScrollLine) { _, _ in revealPendingLineIfReady() }
       .onChange(of: store.isLoading) { _, isLoading in
-        if !isLoading {
-          revealPendingLineIfReady()
-          // The buffer just settled (load / reload finished) — recompute the
-          // gutter change strip against HEAD. Lazy, not per-keystroke.
-          store.send(.refreshGutter)
-        }
+        if !isLoading { revealPendingLineIfReady() }
       }
-      .onChange(of: store.isDirty) { _, isDirty in
-        // A save landed (dirty → clean) without a reload: the working tree
-        // changed, so refresh the gutter strip. Guard on the transition so a
-        // keystroke flipping to dirty doesn't trigger a git probe.
-        if !isDirty {
-          store.send(.refreshGutter)
-        }
-      }
-      .onChange(of: store.gutterStatus) { _, status in
-        highlightModel.updateGutter(status: status)
-      }
+      .onAppear { revealPendingLineIfReady() }
   }
 
-  /// The editor surface plus its hidden command buttons. Split out from `body`
-  /// so the lifecycle `onChange` chain doesn't push the body expression past the
-  /// type-checker's complexity budget.
+  /// The editor surface plus its hidden command buttons + toolbar overlay.
   private var content: some View {
     Group {
       if let loadError = store.loadError {
@@ -80,14 +55,22 @@ struct EditorView: View {
         emptyState
       } else if store.showingDiff {
         DiffView(diff: store.diff, isLoading: store.isDiffLoading)
+      } else if store.isLoading {
+        // CodeEditSourceEditor's `Binding<String>` is one-way: it reads the text
+        // only when the view mounts and never adopts later external changes. The
+        // file loads asynchronously (`.open` → `.fileLoaded`), so we must wait for
+        // the buffer to land before mounting the editor — otherwise it shows empty.
+        // Re-mounting when `isLoading` cycles also picks up an external reload.
+        ProgressView()
+          .controlSize(.small)
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
       } else {
         editor
       }
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(.background)
-    // The diff + blame toggles sit at the top-trailing corner whenever a file is
-    // bound, so they're available both from the editor and the diff panel.
+    // Diff + blame toggles sit at the top-trailing corner whenever a file is bound.
     .overlay(alignment: .topTrailing) {
       if store.fileURL != nil, store.loadError == nil {
         HStack(spacing: 6) {
@@ -98,89 +81,28 @@ struct EditorView: View {
       }
     }
     // ⌘S — explicit save. Hidden command button so the shortcut is owned by the
-    // focused editor without adding chrome.
+    // focused editor without adding chrome. (CodeEditSourceEditor auto-saves
+    // through the bound text, but ⌘S still forces a write + clears dirty.)
     .background {
       Button("Save") { store.send(.save) }
         .keyboardShortcut("s", modifiers: .command)
         .opacity(0)
         .accessibilityHidden(true)
     }
-    // ⇧⌘O — Go to Symbol.
-    .background {
-      Button("Go to Symbol") { isShowingSymbols = true }
-        .keyboardShortcut("o", modifiers: [.command, .shift])
-        .opacity(0)
-        .accessibilityHidden(true)
-        .disabled(highlightModel.symbols.isEmpty)
-    }
-  }
-
-  /// Toolbar button that toggles the working-tree-vs-HEAD diff view. Tinted while
-  /// the diff is showing so its on/off state reads at a glance.
-  private var diffToggleButton: some View {
-    Button {
-      store.send(.toggleDiff)
-    } label: {
-      Label("Diff", systemImage: "plusminus")
-        .labelStyle(.iconOnly)
-    }
-    .buttonStyle(.bordered)
-    .tint(store.showingDiff ? .accentColor : nil)
-    .controlSize(.small)
-    .help(store.showingDiff ? "Hide changes (return to editing)" : "Show changes since HEAD")
-  }
-
-  /// Toolbar button that toggles inline git blame for the focused line. Tinted
-  /// while blame is showing. Hidden in diff mode (blame applies to the editable
-  /// buffer, not the diff panel).
-  @ViewBuilder private var blameToggleButton: some View {
-    if !store.showingDiff {
-      Button {
-        store.send(.toggleBlame)
-      } label: {
-        Label("Blame", systemImage: "person.text.rectangle")
-          .labelStyle(.iconOnly)
-      }
-      .buttonStyle(.bordered)
-      .tint(store.showingBlame ? .accentColor : nil)
-      .controlSize(.small)
-      .help(store.showingBlame ? "Hide git blame" : "Show git blame for the current line")
-    }
-  }
-
-  /// Scroll to `store.pendingScrollLine` once the buffer is loaded, then clear
-  /// the pending jump. No-ops when there's nothing pending or the file is still
-  /// loading. Reuses `EditorHighlightModel.revealLine`, which drives the same
-  /// `scrollRangeToVisible` path as Go-to-Symbol (Phase 5b).
-  private func revealPendingLineIfReady() {
-    guard let line = store.pendingScrollLine, !store.isLoading, store.loadError == nil else { return }
-    if let range = highlightModel.revealLine(line, in: store.text) {
-      selection = range
-    }
-    store.send(.scrollLineConsumed)
   }
 
   private var editor: some View {
-    // A custom AppKit wrapper (not STTextView's stock SwiftUI `TextView`): the
-    // text view owns its buffer + native undo, edits flow out via `onTextChange`,
-    // and syntax colors are painted as rendering attributes by `highlightModel`
-    // — so ⌘Z works and highlighting never round-trips through the buffer.
-    EditorTextView(
-      text: store.text,
-      selection: $selection,
-      isEditable: !store.isLoading,
-      font: highlightModel.font,
-      wrapLines: true,
-      highlightSelectedLine: true,
-      plugins: [highlightModel.scrollPlugin, highlightModel.gutterStripPlugin],
-      onTextChange: { newText in
-        guard newText != store.text else { return }
-        store.send(.textChanged(newText))
-      }
+    SourceEditor(
+      editorTextBinding,
+      language: editorLanguage,
+      configuration: configuration,
+      state: $editorState
     )
-    .overlay(alignment: .top) {
-      symbolPicker
-    }
+    // Re-mount when the buffer is (re)loaded from disk. CES reads its one-way string
+    // binding only at mount, and the file loads asynchronously after the view first
+    // appears, so without this the editor would render empty. `contentVersion` bumps
+    // on every `.fileLoaded`; a plain edit leaves it unchanged, preserving undo.
+    .id(store.contentVersion)
     .safeAreaInset(edge: .top, spacing: 0) {
       if store.externallyModified {
         externalChangeBanner
@@ -193,10 +115,34 @@ struct EditorView: View {
     }
   }
 
+  /// Bridges the feature's plain `String` buffer to the editor. `CodeEditSourceEditor`
+  /// owns the buffer + native undo; writes flow back as `.textChanged` (no direct
+  /// state mutation in the view, per the `store_state_mutation_in_views` lint rule).
+  /// On the user's own edit the new value already equals `store.text`, so the round
+  /// trip is a no-op and the editor's undo stack is preserved. CES never re-reads the
+  /// binding after mount, so an external load / reload is adopted by re-mounting the
+  /// surface (`.id(store.contentVersion)`), not through this binding.
+  private var editorTextBinding: Binding<String> {
+    Binding(
+      get: { store.text },
+      set: { newValue in
+        guard newValue != store.text else { return }
+        store.send(.textChanged(newValue))
+      }
+    )
+  }
+
+  /// Tree-sitter language detected from the open file's extension (40+ languages).
+  /// Falls back to plain text when the type isn't recognized.
+  private var editorLanguage: CodeLanguage {
+    guard let url = store.fileURL else { return .default }
+    return CodeLanguage.detectLanguageFrom(url: url)
+  }
+
+  // MARK: - Blame
+
   /// Subtle bottom bar showing `git blame` for the line the caret is on. Dimmed /
-  /// secondary so it never competes with the code. Shows a loading state while
-  /// blame computes, a "no attribution" hint when the line isn't blameable, and
-  /// `commit · author · relative-date · summary` otherwise.
+  /// secondary so it never competes with the code.
   private var blameBar: some View {
     HStack(spacing: 8) {
       if store.isBlameLoading {
@@ -239,19 +185,52 @@ struct EditorView: View {
     }
   }
 
-  /// The blame attribution for the line the caret is currently on, resolved from
-  /// the selection's UTF-16 offset against the buffer. `nil` when there's no
-  /// blame loaded or the line isn't attributed.
+  /// Blame attribution for the line the caret is currently on, resolved from the
+  /// editor's first cursor position (1-based line). `nil` when no blame is loaded
+  /// or the line isn't attributed.
   private var currentBlameLine: BlameLine? {
     guard let blame = store.blame else { return nil }
-    let offset = selection?.location ?? 0
-    let line = EditorHighlightModel.lineNumber(forUTF16Offset: offset, in: store.text)
+    let line = editorState.cursorPositions?.first?.start.line ?? 1
     return blame.line(line)
   }
 
-  /// Non-blocking banner shown when the open file changed on disk while the
-  /// buffer had unsaved edits. Lets the user discard local changes (Reload) or
-  /// keep them (the next save overwrites disk).
+  // MARK: - Toolbar toggles
+
+  /// Toolbar button that toggles the working-tree-vs-HEAD diff view.
+  private var diffToggleButton: some View {
+    Button {
+      store.send(.toggleDiff)
+    } label: {
+      Label("Diff", systemImage: "plusminus")
+        .labelStyle(.iconOnly)
+    }
+    .buttonStyle(.bordered)
+    .tint(store.showingDiff ? .accentColor : nil)
+    .controlSize(.small)
+    .help(store.showingDiff ? "Hide changes (return to editing)" : "Show changes since HEAD")
+  }
+
+  /// Toolbar button that toggles inline git blame for the focused line. Hidden in
+  /// diff mode (blame applies to the editable buffer, not the diff panel).
+  @ViewBuilder private var blameToggleButton: some View {
+    if !store.showingDiff {
+      Button {
+        store.send(.toggleBlame)
+      } label: {
+        Label("Blame", systemImage: "person.text.rectangle")
+          .labelStyle(.iconOnly)
+      }
+      .buttonStyle(.bordered)
+      .tint(store.showingBlame ? .accentColor : nil)
+      .controlSize(.small)
+      .help(store.showingBlame ? "Hide git blame" : "Show git blame for the current line")
+    }
+  }
+
+  // MARK: - Banners / states
+
+  /// Non-blocking banner shown when the open file changed on disk while the buffer
+  /// had unsaved edits. Reload discards local changes; Keep keeps them.
   private var externalChangeBanner: some View {
     HStack(spacing: 12) {
       Label("This file changed on disk", systemImage: "exclamationmark.triangle.fill")
@@ -271,19 +250,6 @@ struct EditorView: View {
     }
   }
 
-  @ViewBuilder private var symbolPicker: some View {
-    if isShowingSymbols {
-      GoToSymbolView(symbols: highlightModel.symbols) { symbol in
-        isShowingSymbols = false
-        selection = symbol.range
-        highlightModel.reveal(symbol)
-      } onDismiss: {
-        isShowingSymbols = false
-      }
-      .padding(.top, 8)
-    }
-  }
-
   private var emptyState: some View {
     ContentUnavailableView(
       "No File Open",
@@ -298,5 +264,15 @@ struct EditorView: View {
     } description: {
       Text(message)
     }
+  }
+
+  // MARK: - Find-in-files line jump
+
+  /// Move the caret (and scroll) to `store.pendingScrollLine` once the buffer is
+  /// loaded, then clear the pending jump. Reuses the editor's cursor state.
+  private func revealPendingLineIfReady() {
+    guard let line = store.pendingScrollLine, !store.isLoading, store.loadError == nil else { return }
+    editorState.cursorPositions = [CursorPosition(line: line, column: 1)]
+    store.send(.scrollLineConsumed)
   }
 }

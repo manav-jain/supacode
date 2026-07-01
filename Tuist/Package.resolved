@@ -1,5 +1,5 @@
 {
-  "originHash" : "151c3e15ed777a26ecdfc3c1b90f9eb4938f3548e1a306e4a5fae335feda8243",
+  "originHash" : "79496540119fef30abfc38688f34ebe8001bafcda5869a9094651eeada9f5391",
   "pins" : [
     {
       "identity" : "codeeditlanguages",
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/CodeEditApp/CodeEditSourceEditor",
       "state" : {
-        "revision" : "424453d2232c9912933a3b5a1f3d3df669404ed0",
-        "version" : "0.15.2"
+        "revision" : "538344e0538a6c55cbbb0a85e5ad08945dea9109",
+        "version" : "0.15.4"
       }
     },
     {

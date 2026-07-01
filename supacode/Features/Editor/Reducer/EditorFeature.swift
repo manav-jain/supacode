@@ -68,6 +68,13 @@ struct EditorFeature {
     var blame: FileBlame?
     /// True while a blame computation is in flight.
     var isBlameLoading: Bool
+    /// Monotonic counter bumped every time the buffer is (re)populated from disk
+    /// (`.fileLoaded`). The editor view keys `CodeEditSourceEditor` on this via
+    /// `.id(...)` so the surface re-mounts when content lands: CES's `Binding<String>`
+    /// is one-way (read once at mount, never re-reads external changes), and the file
+    /// loads asynchronously *after* the view first appears, so without a re-mount the
+    /// editor would render permanently empty. Not part of `init` — always starts at 0.
+    var contentVersion: Int = 0
 
     init(
       id: UUID = UUID(),
@@ -260,6 +267,9 @@ struct EditorFeature {
         state.text = text
         state.isLoading = false
         state.loadError = nil
+        // Force the editor surface to re-mount so CES adopts the freshly loaded
+        // buffer (its string binding is one-way — see `contentVersion` docs).
+        state.contentVersion += 1
         // The on-disk contents just changed under the buffer (initial load or a
         // conflict-resolving reload). Refresh the (shown) diff / blame so the git
         // decorations track the working tree. The gutter strip is refreshed
