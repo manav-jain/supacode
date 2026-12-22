@@ -3,7 +3,7 @@
   "copyIgnoredOnWorktreeCreate" : true,
   "copyUntrackedOnWorktreeCreate" : true,
   "deleteScript" : "",
-  "openActionID" : "xcode",
+  "openActionID" : "supacode",
   "pullRequestMergeStrategy" : "merge",
   "runScript" : "make run-app",
   "scripts" : [
